@@ -1,0 +1,381 @@
+Subject: [PATCH] BMI423 QCC722x v1.1.5 FAE Reference Fixes (P0 & P1 Defects)
+
+Target Package: QCS7-BMI423-I2C-WINGING-AMAZON_v1.1.5_BFT-12132-beta
+Companion Doc : docs/BMI423_QCS7_FAE_Deep_Dive_Guide.md (Section 4)
+
+1. ADK Spatial Audio Fix [Fix #1][P0] (apply in Qualcomm ADK repository):
+   Note: Vendor drivers/framework_modify.patch is UTF-16LE encoded on disk
+   (convert via `iconv -f UTF-16LE -t UTF-8` before `git apply`), and leaves
+   16-bit LSM6DS accel_conv in app/app/sensor_spatial_audio/sensor_spatial_audio.c
+   (256x scale error for 24-bit BMI423). Update spatial_audio_init() in ADK:
+
+     uint32_t full_scale_accel = 0;
+     sensor_get_configuration(imu, SENSOR_CONFIG_BMI423_ACCEL_G, &full_scale_accel);
+   - accel_conv = (float)full_scale_accel / (float)(1<<15); /* 16-bit legacy bug */
+   + accel_conv = (float)(full_scale_accel * 2.0f) / (float)(1 << 24); /* 24-bit BMI423 */
+
+2. BMI423 Driver Fixes Included in This Patch (drivers/bmi423_driver.c):
+   - [Fix #2][P0] Guard bmi423_set_step_counter_param(s) with
+     #if BMI423_ENABLE_STEP_COUNTER in sensor_bmi423_on().
+   - [Fix #3][P0] Provide weak customer_get_time_map() declaration/fallback
+     when DAHRS_STANDALONE_SIM is removed, zero-init map_ts, and keep on-chip
+     Head Orientation quaternion (quant_w/x/y/z) intact for single-earbud
+     Spatial Audio when BT wallclock is unsynchronized (gate Dual AHRS via
+     ho_valid only).
+   - [Fix #4][P0] Always convert s->interval Hz via bmi423_match_odr() in
+     bmi423_handle_odr_request() when BMI423_ENABLE_HEAD_ORIENTATION is 1.
+   - [Fix #5][P1] Remove !s->triggered_hmc gate in MANUAL HMC calibration so
+     repeated HMC updates take effect, and bound the calibration status poll
+     loop to 30s (6000 * 5ms) using BMI423_E_CALIB_FAIL so SENSCTRL never hangs.
+   - [Fix #6][P1] Use read-modify-write bmi423_map_generic_interrupt(s, FALSE)
+     instead of raw {0x36, 0x0, 0x0} write so Any/No-Motion does not erase TAP
+     interrupt mapping in INT_MAP_FEAT_ENG (0x36).
+   - [Fix #7][P1] Initialize s->int_ctrl = 1, enable
+     SENSOR_CONFIG_BMI423_INT_PIN_CONTROL, and route IO_INT_CTRL, INT_CONF,
+     INT_MAP_HW, INT_MAP_FEAT_ENG, and static const INT_STATUS register
+     pointers for both INT1 (1) and INT2 (2).
+   - [Fix #8][P1] Unmap/disable TAP and Step Counter features in
+     sensor_bmi423_off() and preserve s->fifo_mode across off/on cycles.
+
+Verification & Usage (from package root):
+  git apply --check docs/bmi423_fae_reference_fixes.patch
+  git apply docs/bmi423_fae_reference_fixes.patch
+
+---
+diff --git a/drivers/bmi423_driver.c b/drivers/bmi423_driver.c
+index 9e4a67b..085912a 100644
+--- a/drivers/bmi423_driver.c
++++ b/drivers/bmi423_driver.c
+@@ -94,6 +94,17 @@
+ 
+ #ifdef DAHRS_STANDALONE_SIM
+ #include "dahrs_stub.h"
++#elif BMI423_ENABLE_HEAD_ORIENTATION
++typedef struct {
++    uint32_t local_ref_us;
++    uint32_t wallclock_ref_us;
++} customer_time_map_t;
++
++__attribute__((weak)) bool customer_get_time_map(customer_time_map_t *map)
++{
++    (void)map;
++    return FALSE;
++}
+ #endif
+ 
+ #if BMI423_ENABLE_HEARTBEAT
+@@ -346,18 +357,26 @@ static int8_t bmi423_set_sensor_interrupt_config(sensor_bmi423_t *s, bool int_en
+         return rslt;
+     }
+ 
+-    int_config.int1_lvl = BMI423_USR_IO_INT_CTRL_INT1_LVL_ACTIVE_HIGH;
+-    int_config.int1_od = BMI423_USR_IO_INT_CTRL_INT1_OD_PUSH_PULL;
+-    int_config.int1_output_en = int_enable ? BMI423_ENABLE : BMI423_DISABLE;
++    if (s->int_ctrl == 2) {
++        int_config.int2_lvl = BMI423_USR_IO_INT_CTRL_INT2_LVL_ACTIVE_HIGH;
++        int_config.int2_od = BMI423_USR_IO_INT_CTRL_INT2_OD_PUSH_PULL;
++        int_config.int2_output_en = int_enable ? BMI423_ENABLE : BMI423_DISABLE;
++    } else {
++        int_config.int1_lvl = BMI423_USR_IO_INT_CTRL_INT1_LVL_ACTIVE_HIGH;
++        int_config.int1_od = BMI423_USR_IO_INT_CTRL_INT1_OD_PUSH_PULL;
++        int_config.int1_output_en = int_enable ? BMI423_ENABLE : BMI423_DISABLE;
++    }
+ 
+     rslt = bmi423_reg_set_io_int_ctrl(&int_config, &s->dev);
+ 
+-    if (s->use_level_triggered_gpio_int) {
+-        int_latch_config.int1_mode = BMI423_USR_INT_CONF_INT1_MODE_LATCHED;
++    if (s->int_ctrl == 2) {
++        int_latch_config.int2_mode = s->use_level_triggered_gpio_int ?
++            BMI423_USR_INT_CONF_INT2_MODE_LATCHED : BMI423_USR_INT_CONF_INT2_MODE_PULSED_LONG;
+     } else {
+-        int_latch_config.int1_mode = BMI423_USR_INT_CONF_INT1_MODE_PULSED_LONG;
++        int_latch_config.int1_mode = s->use_level_triggered_gpio_int ?
++            BMI423_USR_INT_CONF_INT1_MODE_LATCHED : BMI423_USR_INT_CONF_INT1_MODE_PULSED_LONG;
+     }
+-    rslt = bmi423_reg_set_int_conf(&int_latch_config, &s->dev);
++    rslt |= bmi423_reg_set_int_conf(&int_latch_config, &s->dev);
+ 
+     return rslt;
+ }
+@@ -371,7 +390,7 @@ static int8_t bmi423_set_sensor_interrupt_config(sensor_bmi423_t *s, bool int_en
+ static int8_t bmi423_map_interrupt(sensor_bmi423_t *s, bool mapping)
+ {
+     struct bmi423_int_map_hw int_map_hw = { 0 };
+-    int8_t rslt = BMI423_OK;
++    int8_t rslt = bmi423_reg_get_int_map_hw(&int_map_hw, &s->dev);
+     if (!mapping) {
+         if (s->fifo_mode) {
+             int_map_hw.fifo_wm_int_map = BMI423_USR_INT_MAP_HW_FIFO_WM_INT_MAP_UNMAPPED;
+@@ -381,14 +400,17 @@ static int8_t bmi423_map_interrupt(sensor_bmi423_t *s, bool mapping)
+         }
+     } else {
+         if (s->fifo_mode) {
+-            int_map_hw.fifo_wm_int_map = BMI423_USR_INT_MAP_HW_FIFO_WM_INT_MAP_INT1;
++            int_map_hw.fifo_wm_int_map = (s->int_ctrl == 2) ?
++                BMI423_USR_INT_MAP_HW_FIFO_WM_INT_MAP_INT2 : BMI423_USR_INT_MAP_HW_FIFO_WM_INT_MAP_INT1;
+         } else {
+-            int_map_hw.acc_drdy_int_map = BMI423_USR_INT_MAP_HW_ACC_DRDY_INT_MAP_INT1;
+-            int_map_hw.gyr_drdy_int_map = BMI423_USR_INT_MAP_HW_GYR_DRDY_INT_MAP_INT1;
++            int_map_hw.acc_drdy_int_map = (s->int_ctrl == 2) ?
++                BMI423_USR_INT_MAP_HW_ACC_DRDY_INT_MAP_INT2 : BMI423_USR_INT_MAP_HW_ACC_DRDY_INT_MAP_INT1;
++            int_map_hw.gyr_drdy_int_map = (s->int_ctrl == 2) ?
++                BMI423_USR_INT_MAP_HW_GYR_DRDY_INT_MAP_INT2 : BMI423_USR_INT_MAP_HW_GYR_DRDY_INT_MAP_INT1;
+         }
+     }
+ 
+-    rslt = bmi423_reg_set_int_map_hw(&int_map_hw, &s->dev);
++    rslt |= bmi423_reg_set_int_map_hw(&int_map_hw, &s->dev);
+ 
+     return rslt;
+ }
+@@ -834,7 +856,8 @@ static int8_t bmi423_map_generic_interrupt(sensor_bmi423_t *s, bool mapping)
+     int8_t rslt = BMI423_OK;
+     rslt = bmi423_reg_get_int_map_feat_eng(&int_map_feat_eng, &s->dev);
+     if (mapping) {
+-        int_map_feat_eng.gen_int_map = BMI423_USR_INT_MAP_FEAT_ENG_GEN_INT_MAP_INT1;
++        int_map_feat_eng.gen_int_map = (s->int_ctrl == 2) ?
++            BMI423_USR_INT_MAP_FEAT_ENG_GEN_INT_MAP_INT2 : BMI423_USR_INT_MAP_FEAT_ENG_GEN_INT_MAP_INT1;
+     } else {
+         int_map_feat_eng.gen_int_map = BMI423_USR_INT_MAP_FEAT_ENG_GEN_INT_MAP_UNMAPPED;
+     }
+@@ -849,7 +872,8 @@ static int8_t bmi423_map_tap_detector_interrupt(sensor_bmi423_t *s, bool mapping
+     int8_t rslt = BMI423_OK;
+     rslt = bmi423_reg_get_int_map_feat_eng(&int_map_feat_eng, &s->dev);
+     if (mapping) {
+-        int_map_feat_eng.tap_int_map = BMI423_USR_INT_MAP_FEAT_ENG_TAP_INT_MAP_INT1;
++        int_map_feat_eng.tap_int_map = (s->int_ctrl == 2) ?
++            BMI423_USR_INT_MAP_FEAT_ENG_TAP_INT_MAP_INT2 : BMI423_USR_INT_MAP_FEAT_ENG_TAP_INT_MAP_INT1;
+     } else {
+         int_map_feat_eng.tap_int_map = BMI423_USR_INT_MAP_FEAT_ENG_TAP_INT_MAP_UNMAPPED;
+     }
+@@ -1080,14 +1104,12 @@ static int8_t bmi423_trigger_head_orientation_calibration(sensor_bmi423_t *s, bm
+         hmc_calib_param.mode = BMI423_HMC_INPUT_CFG_HMC_CALIB_PARAMS_MODE_FEED_HMC_CORRECTION_INPUT;
+         calib_max_retry_times = 0; /* we don't expect calibration failed under manual calibration */
+         BMI423_LOG_INFO("Trigger head orientation manual calibration");
+-        /* HMC will be stored in sensor when powered on. */
+-        if (!s->triggered_hmc) {
+-            hmc_input.hmc_input_x = s->hmc_data.hmc_output_x;
+-            hmc_input.hmc_input_y = s->hmc_data.hmc_output_y;
+-            hmc_input.hmc_input_z = s->hmc_data.hmc_output_z;
+-            hmc_input.hmc_input_w = s->hmc_data.hmc_output_w;
+-            rslt |= bmi423_set_hmc_input(&hmc_input, &s->dev);
+-        }
++        /* Always write HMC input so repeated manual calibration updates take effect */
++        hmc_input.hmc_input_x = s->hmc_data.hmc_output_x;
++        hmc_input.hmc_input_y = s->hmc_data.hmc_output_y;
++        hmc_input.hmc_input_z = s->hmc_data.hmc_output_z;
++        hmc_input.hmc_input_w = s->hmc_data.hmc_output_w;
++        rslt |= bmi423_set_hmc_input(&hmc_input, &s->dev);
+         break;
+     default:
+         BMI423_LOG_ERROR("Invalid head orientation calibration mode: %u", mode);
+@@ -1096,8 +1118,10 @@ static int8_t bmi423_trigger_head_orientation_calibration(sensor_bmi423_t *s, bm
+     }
+     hmc_calib_param.calib_trigger = BMI423_ENABLE;
+     rslt |= bmi423_head_motion_reg_set_hmc_calib_params(&hmc_calib_param, &s->dev);
+-    //start_tick = xTaskGetTickCount();
+-    for (;;)
++    /* Bound poll time (6000 * 5ms = 30s) to avoid hanging SENSCTRL task indefinitely */
++    const uint32_t max_poll_count = 6000U;
++    uint32_t poll_count = 0;
++    for (; poll_count < max_poll_count; poll_count++)
+     {
+ 
+         bmi423_delay_us(5 * 1000, &s->dev);
+@@ -1182,8 +1206,13 @@ static int8_t bmi423_trigger_head_orientation_calibration(sensor_bmi423_t *s, bm
+         }
+     }
+ 
++    if (poll_count >= max_poll_count) {
++        BMI423_LOG_ERROR("HMC calibration poll timeout after %u ms", max_poll_count * 5U);
++        calib_failed = BMI423_CALIB_FAILED;
++    }
++
+     if (calib_failed) {
+-        rslt = BMI423_E_INVALID_MODE;
++        rslt = BMI423_E_CALIB_FAIL;
+         BMI423_LOG_ERROR("HMC calibration failed!");
+     } else {
+         BMI423_LOG_INFO("HMC calibration successful!");
+@@ -1572,7 +1601,9 @@ static sensor_status_t sensor_bmi423_on(bus_id_t bus_id, sensor_id_t sensor_id)
+ 
+     rslt = bmi423_set_no_motion_param(s);
+     rslt |= bmi423_set_any_motion_param(s);
++#if BMI423_ENABLE_STEP_COUNTER
+     rslt |= bmi423_set_step_counter_param(s);
++#endif
+ #if BMI423_ENABLE_HEAD_ORIENTATION
+     uint8_t gyro_offset_calib_setting_reg_addr = 0x6f;
+     uint8_t buf[2] = {0, 0};
+@@ -1679,8 +1710,13 @@ static sensor_status_t sensor_bmi423_off(__attribute__((unused)) bus_id_t bus_id
+     if (s->use_interrupt) {
+         rslt = bmi423_map_interrupt(s, FALSE);
+         rslt |= bmi423_map_generic_interrupt(s, FALSE);
++#if BMI423_ENABLE_TAP
++        if (s->enable_tap) {
++            rslt |= bmi423_map_tap_detector_interrupt(s, FALSE);
++        }
++#endif
+         BMI423_LOG_INFO("deconfig interrupt BMI423");
+-        rslt = bmi423_deconfig_interrupt(s);
++        rslt |= bmi423_deconfig_interrupt(s);
+         if (rslt != BMI423_OK) {
+             BMI423_LOG_ERROR("deconfig interrupt failed");
+             return SENSOR_STATUS_FAILED;
+@@ -1702,13 +1738,25 @@ static sensor_status_t sensor_bmi423_off(__attribute__((unused)) bus_id_t bus_id
+         rslt |= bmi423_enable_disable_feature(s, BMI423_ANY_MOTION_FEATURE, BMI423_DISABLE);
+         s->enable_any_motion = FALSE;
+     }
++#if BMI423_ENABLE_STEP_COUNTER
++    if (s->enable_step_counter) {
++        rslt |= bmi423_enable_disable_feature(s, BMI423_STEP_COUNTER_FEATURE, BMI423_DISABLE);
++    }
++#endif
++#if BMI423_ENABLE_TAP
++    if (s->enable_tap) {
++        rslt |= bmi423_enable_disable_feature(s, BMI423_TAP_FEATURE, BMI423_DISABLE);
++    }
++#endif
+ #if BMI423_ENABLE_HEAD_ORIENTATION
+-    rslt |= bmi423_enable_disable_feature(s, BMI423_HEAD_ORIENTATION_FEATURE, BMI423_DISABLE);
++    if (s->enable_head_orientation) {
++        rslt |= bmi423_enable_disable_feature(s, BMI423_HEAD_ORIENTATION_FEATURE, BMI423_DISABLE);
++    }
+ #endif
+     if (s->fifo_mode) {
+         rslt |= bmi423_set_fifo_config(s, FALSE);
+         rslt |= bmi423_flush_fifo(&s->dev);
+-        s->fifo_mode = FALSE;
++        /* Keep s->fifo_mode intact so subsequent sensor_bmi423_on() restores FIFO mode */
+     }
+     if (rslt != BMI423_OK) {
+         BMI423_LOG_ERROR("Disable Feature Failed");
+@@ -1762,8 +1810,8 @@ static bool bmi423_handle_odr_request(sensor_id_t sensor_id, uint32_t value)
+     s->interval = BMI423_SAMPLE_RATE;
+ #else
+     s->interval = value;
+-    value = bmi423_match_odr(value);
+ #endif
++    value = bmi423_match_odr(s->interval);
+ 
+ #if BMI423_ENABLE_HEARTBEAT
+     s->heartbeat_timeout_us = bmi423_heartbeat_timeout_from_odr(s->interval);
+@@ -2029,7 +2077,7 @@ static bool sensor_bmi423_set_config(sensor_id_t sensor_id, sensor_config_key_t
+         case SENSOR_CONFIG_BMI423_INT_PIN_CONTROL:
+         {
+             assert(value == 1 || value == 2);
+-            //s->int_ctrl = value;
++            s->int_ctrl = value;
+         }
+         return TRUE;
+ 
+@@ -2087,7 +2135,9 @@ static bool sensor_bmi423_read_setup(sensor_id_t sensor_id, uint8_t *raw_data_pt
+ {
+     sensor_bmi423_t *s = (sensor_bmi423_t *)sensor_subclass_data(sensor_id);
+ 
+-    static const uint8_t int_status_reg = BMI423_REG_USR_INT_STATUS_INT1;
++    static const uint8_t int1_status_reg = BMI423_REG_USR_INT_STATUS_INT1;
++    static const uint8_t int2_status_reg = BMI423_REG_USR_INT_STATUS_INT2;
++    const uint8_t *int_status_reg = (s->int_ctrl == 2) ? &int2_status_reg : &int1_status_reg;
+     static const uint8_t data_reg = BMI423_REG_USR_ACC_DATA_X_LSB;
+     static const uint8_t feature_status_reg = BMI423_REG_USR_FEATURE_STATUS_0;
+     static const uint8_t temp_data_reg = BMI423_REG_USR_TEMP_DATA;
+@@ -2114,7 +2164,7 @@ static bool sensor_bmi423_read_setup(sensor_id_t sensor_id, uint8_t *raw_data_pt
+     /* Write register address and then read 14 bytes */
+     if (sensor_transfer_begin(sensor_id))
+     {
+-        sensor_add_transfer(sensor_id, &int_status_reg, sizeof(int_status_reg), interrupt_status, s->dev.dummy_byte + 2);
++        sensor_add_transfer(sensor_id, int_status_reg, sizeof(uint8_t), interrupt_status, s->dev.dummy_byte + 2);
+         sensor_add_transfer(sensor_id, &feature_status_reg,
+                 sizeof(feature_status_reg), feature_status, s->dev.dummy_byte + 2);
+ #if BMI423_ENABLE_HEAD_ORIENTATION
+@@ -2200,14 +2250,13 @@ static void  sensor_bmi423_process_fifo_data(sensor_id_t  sensor_id,
+ #endif
+ #if BMI423_ENABLE_HEAD_ORIENTATION
+     sensor_time_t ho_ts = sensor_get_timestamp(sensor_id);
+-    customer_time_map_t map_ts;
++    customer_time_map_t map_ts = {0};
+     bool wall_clock_valid = customer_get_time_map(&map_ts);
+-    int32_t offset_ts = map_ts.wallclock_ref_us - map_ts.local_ref_us;
+-    ho_ts += offset_ts;
++    int32_t offset_ts = wall_clock_valid ? (int32_t)(map_ts.wallclock_ref_us - map_ts.local_ref_us) : 0;
+     memcpy(&orientation_data, &orientation_buffer[s->dev.dummy_byte], sizeof(orientation_data));
+ 
+     next_cache.orientation_data = orientation_data;
+-    next_cache.ho_ts = ho_ts;
++    next_cache.ho_ts = wall_clock_valid ? (ho_ts + offset_ts) : 0;
+     next_cache.ho_valid = wall_clock_valid;
+     sensor_bmi423_parse_gyro_calibrator_offset(&gyro_calibrator_offset_buffer[s->dev.dummy_byte],
+                                                next_cache.gyro_calibrator_offset);
+@@ -2308,7 +2357,6 @@ static void  sensor_bmi423_process_fifo_data(sensor_id_t  sensor_id,
+ 
+ //static uint8_t disable_feature_reg[3] = {0x21, 0x0, 0x0};
+ //static uint8_t sync_conf_reg[3] = {0x22, 0x01, 0x00};
+-static uint8_t unmap_generic_int[3] = {0x36, 0x0, 0x0};
+ 
+ /**
+  * @brief  Process the data read from the sensor
+@@ -2321,7 +2369,6 @@ static void sensor_bmi423_process_data(sensor_id_t  sensor_id, const uint8_t *ra
+ {
+     sensor_bmi423_t *s = (sensor_bmi423_t *)sensor_subclass_data(sensor_id);
+     struct bmi423_imu_time_data imu_time_data = {0};
+-    sensor_status_t status;
+     sensor_time_t ts = sensor_get_timestamp(sensor_id);
+     bool target_feature_trigger = FALSE;
+ #if BMI423_ENABLE_STEP_COUNTER
+@@ -2357,8 +2404,8 @@ static void sensor_bmi423_process_data(sensor_id_t  sensor_id, const uint8_t *ra
+             //sensor_transfer(sensor_id, disable_feature_reg, sizeof(disable_feature_reg), NULL, 0);
+             //sensor_transfer(sensor_id, sync_conf_reg, sizeof(sync_conf_reg), NULL, 0);
+             if (target_feature_trigger) {
+-                status = sensor_transfer(sensor_id, unmap_generic_int, sizeof(unmap_generic_int), NULL, 0);
+-                if (status != SENSOR_STATUS_SUCCESS) {
++                /* Use read-modify-write so TAP interrupt mapping in 0x36 is preserved */
++                if (bmi423_map_generic_interrupt(s, FALSE) != BMI423_OK) {
+                     BMI423_LOG_ERROR("Unmap generic interrupt failed");
+                 }
+             }
+@@ -2400,30 +2447,22 @@ static void sensor_bmi423_process_data(sensor_id_t  sensor_id, const uint8_t *ra
+         fi_ptr->ts_xyz3_quaternion_temp_int32.z[0] = imu_time_data.rate_data_z;
+ 
+ #if BMI423_ENABLE_HEAD_ORIENTATION
+-        customer_time_map_t map_ts;
++        customer_time_map_t map_ts = {0};
+         bool wall_clock_valid = customer_get_time_map(&map_ts);
+-        int32_t offset_ts = wall_clock_valid ? (map_ts.wallclock_ref_us - map_ts.local_ref_us) : 0;
++        int32_t offset_ts = wall_clock_valid ? (int32_t)(map_ts.wallclock_ref_us - map_ts.local_ref_us) : 0;
+         int32_t gyro_calibrator_offset[3];
+         sensor_bmi423_parse_gyro_calibrator_offset(&gyro_calibrator_offset_buffer[s->dev.dummy_byte],
+                                                    gyro_calibrator_offset);
+         fi_ptr->ts_xyz3_quaternion_temp_int32.x[2] = gyro_calibrator_offset[0];
+         fi_ptr->ts_xyz3_quaternion_temp_int32.y[2] = gyro_calibrator_offset[1];
+         fi_ptr->ts_xyz3_quaternion_temp_int32.z[2] = gyro_calibrator_offset[2];
++        /* Keep on-chip quaternion intact for single-earbud Spatial Audio; gate Dual AHRS via ho_valid */
+         fi_ptr->ts_xyz3_quaternion_temp_int32.quant_w = orientation_data.w;
+         fi_ptr->ts_xyz3_quaternion_temp_int32.quant_x = orientation_data.x;
+         fi_ptr->ts_xyz3_quaternion_temp_int32.quant_y = orientation_data.y;
+         fi_ptr->ts_xyz3_quaternion_temp_int32.quant_z = orientation_data.z;
+-        fi_ptr->ts_xyz3_quaternion_temp_int32.ho_ts = ts + offset_ts;
++        fi_ptr->ts_xyz3_quaternion_temp_int32.ho_ts = wall_clock_valid ? (ts + offset_ts) : 0;
+         fi_ptr->ts_xyz3_quaternion_temp_int32.ho_valid = wall_clock_valid;
+-
+-        if (!wall_clock_valid) {
+-            fi_ptr->ts_xyz3_quaternion_temp_int32.quant_w = 0;
+-            fi_ptr->ts_xyz3_quaternion_temp_int32.quant_x = 0;
+-            fi_ptr->ts_xyz3_quaternion_temp_int32.quant_y = 0;
+-            fi_ptr->ts_xyz3_quaternion_temp_int32.quant_z = 0;
+-            fi_ptr->ts_xyz3_quaternion_temp_int32.ho_ts   = 0;
+-        }
+-
+ #else
+         fi_ptr->ts_xyz3_quaternion_temp_int32.quant_w = 0;
+         fi_ptr->ts_xyz3_quaternion_temp_int32.quant_x = 0;
+@@ -2604,6 +2643,8 @@ sensor_id_t sensor_bmi423(void)
+ 
+     s->sensor_id = sensor_id;
+ 
++    s->int_ctrl = 1;
++
+     s->use_level_triggered_gpio_int = 1;
+ 
+     s->threshold = 0x68; /* 1LSB equals to 0.48mg. Default is 83mg, setting to 50mg. */
